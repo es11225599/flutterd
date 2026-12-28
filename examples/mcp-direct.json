@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "flutterd": {
+      "command": "C:/path/to/flutterd.exe",
+      "args": ["mcp"],
+      "cwd": "/path/to/your/flutter-project"
+    }
+  }
+}

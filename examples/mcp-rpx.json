@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "flutterd": {
+      "command": "rpx",
+      "args": ["flutterd@0.1.0", "--", "mcp"],
+      "cwd": "/path/to/your/flutter-project"
+    }
+  }
+}
