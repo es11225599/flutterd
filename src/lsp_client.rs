@@ -189,6 +189,12 @@ impl LspClient {
 
         let (etx, erx) = channel::<Event>();
         let etx2 = etx.clone();
+        // Server->client REQUESTS (e.g. window/workDoneProgress/create) must
+        // be answered, exactly as flutter_tools does (_sendResponse(id,
+        // null)). Without a reply the Dart server never starts workDone
+        // progress, so no begin/end ever arrives for a changed-but-clean
+        // file and analyze_files waits out the full timeout (120s).
+        let wtx_reply = wtx.clone();
         std::thread::spawn(move || {
             let mut dec = FrameDecoder::default();
             let mut buf = [0u8; 8192];
@@ -240,7 +246,25 @@ impl LspClient {
                                                 _ => { let _ = etx2.send(Event::Other); }
                                             }
                                         }
+                                        "window/workDoneProgress/create" => {
+                                            if let Some(rid) = &msg.id {
+                                                let resp = json!({"jsonrpc":"2.0","id":rid,"result":null});
+                                                if let Ok(body) = serde_json::to_vec(&resp) {
+                                                    let _ = wtx_reply.send(encode_message(&body));
+                                                }
+                                            }
+                                            let _ = etx2.send(Event::Other);
+                                        }
                                         _ => {
+                                            // Any other server->client request:
+                                            // reply null instead of hanging the
+                                            // server on a request we ignore.
+                                            if msg.id.is_some() {
+                                                let resp = json!({"jsonrpc":"2.0","id":msg.id.clone().unwrap(),"result":null});
+                                                if let Ok(body) = serde_json::to_vec(&resp) {
+                                                    let _ = wtx_reply.send(encode_message(&body));
+                                                }
+                                            }
                                             let _ = etx2.send(Event::Other);
                                         }
                                     }
