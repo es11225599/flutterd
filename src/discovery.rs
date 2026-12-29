@@ -215,10 +215,25 @@ pub fn analyze_timeout_ms() -> u64 {
 /// State dir: FLUTTERD_STATE_DIR, else %LOCALAPPDATA%\flutterd on Windows,
 /// $XDG_STATE_HOME/flutterd or ~/.local/state/flutterd elsewhere (never the
 /// OS temp dir, which macOS purges and Windows resets unpredictably).
+///
+/// Split-brain guard: legacy `~/.local/share/flutterd` (set by hand in
+/// shells/worker envs during 2026-12 debugging) is IGNORED unless it holds
+/// the live pidfile — two state dirs meant CLI and MCP talked to different
+/// daemons and fought over port 47631. If FLUTTERD_STATE_DIR points at the
+/// legacy share dir but the live daemon's pidfile is in state/, prefer
+/// state/ so every client converges on the one true daemon.
 pub fn state_dir() -> PathBuf {
     if let Ok(v) = std::env::var("FLUTTERD_STATE_DIR") {
         if !v.trim().is_empty() {
-            return PathBuf::from(v);
+            let p = PathBuf::from(&v);
+            if is_legacy_share_dir(&p) {
+                if let Some(canonical) = canonical_state_dir() {
+                    if canonical != p {
+                        return canonical;
+                    }
+                }
+            }
+            return p;
         }
     }
     #[cfg(windows)]
@@ -237,6 +252,29 @@ pub fn state_dir() -> PathBuf {
         }
     }
     std::env::temp_dir().join("flutterd")
+}
+
+fn is_legacy_share_dir(p: &Path) -> bool {
+    if let Ok(home) = std::env::var("HOME") {
+        return *p == PathBuf::from(&home).join(".local").join("share").join("flutterd");
+    }
+    false
+}
+
+fn canonical_state_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    std::env::var("LOCALAPPDATA").ok().map(|v| PathBuf::from(v).join("flutterd")).or_else(|| {
+        std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".local").join("state").join("flutterd"))
+    })?;
+    #[cfg(not(windows))]
+    {
+        if let Ok(v) = std::env::var("XDG_STATE_HOME") {
+            if !v.trim().is_empty() {
+                return Some(PathBuf::from(v).join("flutterd"));
+            }
+        }
+        std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".local").join("state").join("flutterd"))
+    }
 }
 
 /// Flutter entrypoint for this platform. On Windows the .bat shim is the

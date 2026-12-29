@@ -436,6 +436,7 @@ impl LspClient {
         // sent) and will publish nothing new — complete immediately with
         // the stored diagnostics, never fabricate a clean result.
         let mut saw_begin = false;
+        let mut last_event_at = Some(Instant::now());
         loop {
             let now = Instant::now();
             if now > deadline {
@@ -448,37 +449,56 @@ impl LspClient {
             }
             let wait = match settled_at {
                 Some(t) => std::cmp::min(quiet.saturating_sub(now.duration_since(t)), deadline - now),
+                // Cap to `quiet` once analysis started, so the idle-break in
+                // the Timeout arm can fire long before the deadline.
+                None if saw_begin => std::cmp::min(quiet, deadline - now),
                 None => deadline - now,
             };
             match self.events.recv_timeout(wait) {
-                Ok(Event::ProgressBegin) => {
-                    saw_begin = true;
-                }
-                Ok(Event::Diagnostics { uri, diags }) => {
-                    results.insert(uri, diags);
-                    saw_diag = true;
-                    settled_at = Some(Instant::now());
-                }
-                Ok(Event::ProgressEnd) => {
-                    if !saw_begin && !saw_diag {
-                        // Analysis never (re)started for this call. Nothing
-                        // new will arrive; break now. The daemon decides
-                        // clean-vs-stored diagnostics, not this empty map.
-                        break;
+                Ok(ev) => {
+                    last_event_at = Some(Instant::now());
+                    match ev {
+                        Event::ProgressBegin => {
+                            saw_begin = true;
+                        }
+                        Event::Diagnostics { uri, diags } => {
+                            results.insert(uri, diags);
+                            saw_diag = true;
+                            settled_at = Some(Instant::now());
+                        }
+                        Event::ProgressEnd => {
+                            if !saw_begin && !saw_diag {
+                                // Analysis never (re)started for this call. Nothing
+                                // new will arrive; break now. The daemon decides
+                                // clean-vs-stored diagnostics, not this empty map.
+                                break;
+                            }
+                            // Analysis finished. Break after the quiet grace period
+                            // (loop head) so trailing publishDiagnostics still land —
+                            // including the clean-project case with zero batches.
+                            if settled_at.is_none() {
+                                settled_at = Some(Instant::now());
+                            }
+                            if saw_diag {
+                                break;
+                            }
+                        }
+                        _ => continue,
                     }
-                    // Analysis finished. Break after the quiet grace period
-                    // (loop head) so trailing publishDiagnostics still land —
-                    // including the clean-project case with zero batches.
-                    if settled_at.is_none() {
-                        settled_at = Some(Instant::now());
-                    }
-                    if saw_diag {
-                        break;
-                    }
                 }
-                Ok(_) => continue,
                 Err(RecvTimeoutError::Timeout) => {
                     if settled_at.is_some() {
+                        break;
+                    }
+                    // Idle-break guard: a clean edit can settle with NO event
+                    // at all (server decides nothing changed). Previously
+                    // this waited the full 120s deadline — the exact
+                    // `analysis 120005ms` symptom. If analysis started
+                    // (saw_begin) and then nothing arrived for `quiet`,
+                    // treat as settled: end-of-analysis whitespace is
+                    // indistinguishable from silence, and waiting longer
+                    // only blocks the shared daemon.
+                    if saw_begin && last_event_at.map(|t| t.elapsed() >= quiet).unwrap_or(false) {
                         break;
                     }
                     // Nothing reported yet: keep waiting until the deadline,

@@ -551,43 +551,19 @@ pub fn serve() -> i32 {
         shutdown: shutdown.clone(),
     }));
 
-    // Accept loop on main thread; each connection handled inline (JSON-lines, one request per line).
-    // Sequential handling is intentional: analyze/test are long-running and shared state is the point.
+    // Accept loop spawns one thread per connection. State is still a single
+    // Mutex, BUT cheap methods (ping/status/logs/stop) must NOT queue behind
+    // a 120s analyze: they are answered from lock-free snapshots / atomic
+    // flags. Heavy methods (analyze/test/bootstrap) take the state lock and
+    // serialize among themselves — that part is intentional, the LSP client
+    // and stored diagnostics are shared state.
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
-                let reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => continue });
-                for line in reader.lines() {
-                    let line = match line { Ok(l) => l, Err(_) => break };
-                    if line.trim().is_empty() { continue; }
-                    let resp = {
-                        let mut st = state.lock().unwrap();
-                        match serde_json::from_str::<Request>(&line) {
-                            Ok(req) => {
-                                let id = req.id.clone();
-                                match st.handle(&req) {
-                                    Ok(result) => json!({"id": id, "ok": true, "result": result}),
-                                    Err(e) => {
-                                        log(&format!("error on {}: {e}", req.method));
-                                        json!({"id": id, "ok": false, "error": e})
-                                    }
-                                }
-                            }
-                            Err(e) => json!({"id": null, "ok": false, "error": format!("bad request: {e}")}),
-                        }
-                    };
-                    // serde_json already escapes control chars; this guard is
-                    // belt-and-braces against any future hand-built payload
-                    // containing a literal newline inside a string value,
-                    // which would split the one-line frame and corrupt the
-                    // client's read_line parse at a fixed column.
-                    let mut out = strip_raw_newlines_in_strings(&serde_json::to_string(&resp).unwrap_or_default());
-                    out.push('\n');
-                    if stream.write_all(out.as_bytes()).is_err() { break; }
-                    let _ = stream.flush();
-                    if shutdown.load(Ordering::SeqCst) { break; }
-                }
+                let state2 = state.clone();
+                let shutdown2 = shutdown.clone();
+                std::thread::spawn(move || handle_conn(stream, state2, shutdown2));
+                continue;
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -606,4 +582,85 @@ pub fn serve() -> i32 {
     remove_pid();
     log("flutterd stopped");
     0
+}
+
+fn handle_conn(mut stream: std::net::TcpStream, state: Arc<Mutex<DaemonState>>, shutdown: Arc<AtomicBool>) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
+                let reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
+                for line in reader.lines() {
+                    let line = match line { Ok(l) => l, Err(_) => break };
+                    if line.trim().is_empty() { continue; }
+                    // Fast path: ping/status/logs/stop without the state lock.
+                    // A hung analyze holds the lock for up to timeout; these
+                    // must stay responsive (measured 0.04-0.15s idle, minutes
+                    // when queued behind analyze — the bug this fixes).
+                    let resp = match serde_json::from_str::<Request>(&line) {
+                        Ok(req) if is_fast_method(&req.method) => {
+                            let id = req.id.clone();
+                            match fast_handle(&req, &state, &shutdown) {
+                                Ok(result) => json!({"id": id, "ok": true, "result": result}),
+                                Err(e) => json!({"id": id, "ok": false, "error": e}),
+                            }
+                        }
+                        Ok(req) => {
+                            let mut st = state.lock().unwrap();
+                            let id = req.id.clone();
+                            match st.handle(&req) {
+                                Ok(result) => json!({"id": id, "ok": true, "result": result}),
+                                Err(e) => {
+                                    log(&format!("error on {}: {e}", req.method));
+                                    json!({"id": id, "ok": false, "error": e})
+                                }
+                            }
+                        }
+                        Err(e) => json!({"id": null, "ok": false, "error": format!("bad request: {e}")}),
+                    };
+                    // serde_json already escapes control chars; this guard is
+                    // belt-and-braces against any future hand-built payload
+                    // containing a literal newline inside a string value,
+                    // which would split the one-line frame and corrupt the
+                    // client's read_line parse at a fixed column.
+                    let mut out = strip_raw_newlines_in_strings(&serde_json::to_string(&resp).unwrap_or_default());
+                    out.push('\n');
+                    if stream.write_all(out.as_bytes()).is_err() { break; }
+                    let _ = stream.flush();
+                    if shutdown.load(Ordering::SeqCst) { break; }
+                }
+}
+
+fn is_fast_method(m: &str) -> bool {
+    matches!(m, "ping" | "status" | "logs" | "stop")
+}
+
+/// Lock-free fast path. `status` uses try_lock: during a long analyze it
+/// returns a snapshot whose mutable counters may lag — honest degradation,
+/// never a 120s queue. `ping`/`stop` need no state at all.
+fn fast_handle(req: &Request, state: &Arc<Mutex<DaemonState>>, shutdown: &Arc<AtomicBool>) -> Result<Value, String> {
+    match req.method.as_str() {
+        "ping" => Ok(json!({"ok": true, "pid": std::process::id(), "version": VERSION})),
+        "stop" => {
+            shutdown.store(true, Ordering::SeqCst);
+            Ok(json!({"ok": true, "stopping": true}))
+        }
+        "logs" => {
+            let tail = params_tail(&req.params);
+            let text = std::fs::read_to_string(log_path()).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            let n = lines.len();
+            let take = if tail >= n { lines } else { lines[n - tail..].to_vec() };
+            Ok(json!({"ok": true, "lines": take}))
+        }
+        "status" => {
+            match state.try_lock() {
+                Ok(st) => Ok(st.status()),
+                Err(_) => Ok(json!({
+                    "daemon": {"pid": std::process::id(), "version": VERSION},
+                    "busy": true,
+                    "busy_note": "an analyze/test is holding the state lock; counters lag until it finishes",
+                    "language_server": "busy",
+                })),
+            }
+        }
+        _ => Err(format!("unknown fast method: {}", req.method)),
+    }
 }
