@@ -16,22 +16,18 @@ pub struct TestOutcome {
 
 pub const NOT_BOOTSTRAPPED_MSG: &str = "Flutter SDK not bootstrapped yet; run flutter once (or `flutterd bootstrap`) — test requires engine artifacts (frontend_server_aot snapshot, flutter_tester, patched SDK) that only the Flutter bootstrap downloads.";
 
-pub fn run_flutter_test(flutter_bat: &Path, args: &[String]) -> Result<TestOutcome, String> {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new(flutter_bat);
-        c.arg("test");
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new(flutter_bat);
-        c.arg("test");
-        c
-    };
+pub fn run_flutter_test(flutter_bat: &Path, args: &[String], cwd: Option<&Path>) -> Result<TestOutcome, String> {
+    let mut cmd = Command::new(flutter_bat);
+    cmd.arg("test");
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // `flutter test` requires a pubspec.yaml in cwd. The daemon's cwd is
+    // wherever it was first spawned, so the caller must pass the project
+    // root explicitly; args may be absolute paths.
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     let start = Instant::now();
     let out = cmd
         .output()

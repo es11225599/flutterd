@@ -109,10 +109,19 @@ pub fn path_to_uri(p: &Path) -> String {
 
 pub fn uri_to_path(uri: &str) -> String {
     let mut s = uri.strip_prefix("file://").unwrap_or(uri).to_string();
-    if s.starts_with('/') && s.len() > 1 && s.as_bytes().get(2) == Some(&b':') {
-        s.remove(0);
+    #[cfg(windows)]
+    {
+        if s.starts_with('/') && s.len() > 1 && s.as_bytes().get(2) == Some(&b':') {
+            s.remove(0);
+        }
+        s.replace('/', "\\")
     }
-    s.replace('/', "\\")
+    #[cfg(not(windows))]
+    {
+        // "file:///Users/x" -> strip "file://" leaves "/Users/x" (correct).
+        // Percent-escapes (%20) are left as-is: display-only, never re-opened.
+        s
+    }
 }
 
 fn severity_name(n: i64) -> &'static str {
@@ -128,6 +137,7 @@ fn severity_name(n: i64) -> &'static str {
 enum Event {
     Response { id: i64, ok: bool },
     Diagnostics { uri: String, diags: Vec<Diagnostic> },
+    ProgressBegin,
     ProgressEnd,
     Other,
 }
@@ -214,10 +224,20 @@ impl LspClient {
                                         }
                                         "window/workDoneProgress" => {
                                             let kind = msg.params.as_ref().and_then(|p| p["value"]["kind"].as_str());
-                                            if kind == Some("end") {
-                                                let _ = etx2.send(Event::ProgressEnd);
-                                            } else {
-                                                let _ = etx2.send(Event::Other);
+                                            match kind {
+                                                Some("begin") => { let _ = etx2.send(Event::ProgressBegin); }
+                                                Some("end") => { let _ = etx2.send(Event::ProgressEnd); }
+                                                _ => { let _ = etx2.send(Event::Other); }
+                                            }
+                                        }
+                                        "$/progress" => {
+                                            // flutter_tools listens here (analysis.dart
+                                            // _handleProgress): tokens carry begin/end.
+                                            let kind = msg.params.as_ref().and_then(|p| p["value"]["kind"].as_str());
+                                            match kind {
+                                                Some("begin") => { let _ = etx2.send(Event::ProgressBegin); }
+                                                Some("end") => { let _ = etx2.send(Event::ProgressEnd); }
+                                                _ => { let _ = etx2.send(Event::Other); }
                                             }
                                         }
                                         _ => {
@@ -314,7 +334,18 @@ impl LspClient {
     }
 
     /// Open (or change) files and collect diagnostics until workDoneProgress `end`
-    /// or a quiet period after the first diagnostics batch. Overall bounded by `timeout`.
+    /// or a quiet period. Overall bounded by `timeout`.
+    ///
+    /// Completion rules (all three needed, otherwise a clean project waits out
+    /// the full timeout and its stored diagnostics are then wrongly cleared):
+    /// 1. `ProgressEnd` with NO diagnostics yet still finishes the wait — after
+    ///    a short grace drain for trailing `publishDiagnostics`. The dart
+    ///    server sends no diagnostic batch for error-free files, so "no batch
+    ///    ever" must not mean "keep waiting".
+    /// 2. If NO file content changed (nothing sent), there is nothing to wait
+    ///    for: return immediately with an empty result.
+    /// 3. Stale events from previous analyzes are drained before the wait, so a
+    ///    late `ProgressEnd`/batch from the last call cannot end this one early.
     pub fn analyze_files(
         &mut self,
         files: &[PathBuf],
@@ -322,6 +353,7 @@ impl LspClient {
         quiet: Duration,
     ) -> Result<HashMap<String, Vec<Diagnostic>>, String> {
         self.next_id += 1;
+        let mut sent_any = false;
         for f in files {
             let text = std::fs::read_to_string(f).unwrap_or_default();
             let hash = simple_hash(&text);
@@ -339,6 +371,7 @@ impl LspClient {
                     }),
                 );
                 self.opened.insert(f.clone(), hash);
+                sent_any = true;
             } else {
                 let _ = self.notify(
                     "textDocument/didOpen",
@@ -347,44 +380,85 @@ impl LspClient {
                     }),
                 );
                 self.opened.insert(f.clone(), hash);
+                sent_any = true;
             }
+        }
+
+        // Always drain events queued by earlier analyzes before waiting, so
+        // a stale ProgressEnd or diagnostic batch cannot complete this call
+        // early — including the no-change case (which must not resurrect a
+        // previous call's batch as its own result).
+        while self.events.try_recv().is_ok() {}
+
+        if !sent_any {
+            // Nothing changed on the server side. Return empty AND signal
+            // "no progress": the daemon replays stored diagnostics for the
+            // scope instead of fabricating a clean result. (Previously this
+            // returned empty and the daemon cleared stored diagnostics,
+            // turning a 148-issue tree into a false "No issues found!".)
+            return Ok(HashMap::new());
         }
 
         let mut results: HashMap<String, Vec<Diagnostic>> = HashMap::new();
         let deadline = Instant::now() + timeout;
-        let mut last_diag_at: Option<Instant> = None;
+        // Anchor for the quiet/completion exit: first diagnostic batch, else
+        // the ProgressEnd that says analysis finished with nothing to report.
+        let mut settled_at: Option<Instant> = None;
+        let mut saw_diag = false;
+        // flutter analyze (analyze_once.dart) completes on the first
+        // analyzing==false AFTER analysis started. Track whether analysis
+        // actually started this call: a stray End with no Begin means the
+        // server considered the workspace already analyzed (no didChange
+        // sent) and will publish nothing new — complete immediately with
+        // the stored diagnostics, never fabricate a clean result.
+        let mut saw_begin = false;
         loop {
             let now = Instant::now();
             if now > deadline {
                 break;
             }
-            if let Some(t) = last_diag_at {
+            if let Some(t) = settled_at {
                 if now.duration_since(t) >= quiet {
                     break;
                 }
             }
-            let wait = match last_diag_at {
-                Some(t) => std::cmp::min(quiet, deadline - now),
+            let wait = match settled_at {
+                Some(t) => std::cmp::min(quiet.saturating_sub(now.duration_since(t)), deadline - now),
                 None => deadline - now,
             };
             match self.events.recv_timeout(wait) {
+                Ok(Event::ProgressBegin) => {
+                    saw_begin = true;
+                }
                 Ok(Event::Diagnostics { uri, diags }) => {
                     results.insert(uri, diags);
-                    last_diag_at = Some(Instant::now());
+                    saw_diag = true;
+                    settled_at = Some(Instant::now());
                 }
                 Ok(Event::ProgressEnd) => {
-                    // Give a brief grace period for trailing publishDiagnostics.
-                    if last_diag_at.is_some() {
+                    if !saw_begin && !saw_diag {
+                        // Analysis never (re)started for this call. Nothing
+                        // new will arrive; break now. The daemon decides
+                        // clean-vs-stored diagnostics, not this empty map.
                         break;
                     }
-                    last_diag_at = Some(Instant::now());
+                    // Analysis finished. Break after the quiet grace period
+                    // (loop head) so trailing publishDiagnostics still land —
+                    // including the clean-project case with zero batches.
+                    if settled_at.is_none() {
+                        settled_at = Some(Instant::now());
+                    }
+                    if saw_diag {
+                        break;
+                    }
                 }
                 Ok(_) => continue,
                 Err(RecvTimeoutError::Timeout) => {
-                    if last_diag_at.is_some() {
+                    if settled_at.is_some() {
                         break;
                     }
-                    // no diagnostics yet: keep waiting within overall timeout; on expiry loop breaks
+                    // Nothing reported yet: keep waiting until the deadline,
+                    // then return whatever was collected (possibly empty).
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {

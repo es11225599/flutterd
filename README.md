@@ -239,3 +239,51 @@ Proven live:
 - rpx: `rpx --help` verified; `rpx file:///...@<sha> -- mcp` built flutterd from a local git fixture through rpx's cache and answered `initialize` + `tools/list`. Remote `rpx flutterd` was **not** run (unpublished — would fail) and nothing was published.
 
 Not proven (stated plainly): a live successful `analyze`/`test` against a real Dart SDK — `where dart` is empty on this machine and the Flutter checkout's `bin/cache` does not exist yet (SDK never bootstrapped), so no warm-vs-cold timing was measured and none is claimed. Run `flutterd bootstrap` (or flutter once) and the same commands exercise the real paths; the error paths above are exactly what was verified.
+
+## Local macOS patches (this machine, 2026-12-29)
+
+Upstream `main` @ `a16294a` was Windows-first and untested on macOS.
+This checkout carries local fixes, benchmarked against real
+`flutter analyze` / `flutter test` on flutter-afin@master
+(Flutter 3.47.8, arm64):
+
+1. **Completion loop (`src/lsp_client.rs` `analyze_files`)** — a clean
+   project never publishes diagnostics, so the old loop waited out the
+   full 120s timeout. Now: `ProgressBegin` tracked, `ProgressEnd` with
+   no begin/diag completes immediately, no-change returns empty without
+   waiting, stale events drained before every wait.
+2. **`$​/progress` + `window/workDoneProgress` begin events** mapped to
+   internal ProgressBegin/End (flutter_tools only uses `$/progress`).
+3. **`flutter_bat` non-Windows** (`src/discovery.rs`) — returns
+   `bin/flutter`, not `bin/flutter.bat` (spawning .bat on macOS gave
+   Permission denied). `test` also takes an explicit project cwd
+   (`src/test_runner.rs`, `src/daemon.rs` `do_test`) — was "No pubspec".
+4. **PATH separator** uses `MAIN_SEPARATOR` (was `;`). State dir on
+   non-Windows: `$XDG_STATE_HOME/flutterd` or `~/.local/state/flutterd`,
+   never the temp dir.
+5. **`uri_to_path` non-Windows** — no backslash replacement.
+6. **Wire protocol** — `files_analyzed` path list removed (327KB frame
+   truncated the client's `read_line` parse: "EOF while parsing a string
+   at line 1 column 327212"); client now reads until the buffer parses;
+   daemon escapes raw newlines inside JSON strings.
+7. **False-clean guards (`src/daemon.rs` `do_analyze`)** — analyze and
+   analyze-changed both filter to changed files; when the server
+   publishes nothing and the daemon holds stored diagnostics for the
+   scope, the stored set is replayed (scope-aware) instead of reporting
+   "No issues". Stale-clear only when the call settled before timeout.
+
+Benchmarks (flutter-afin, master with 148 known issues):
+
+| Command | Real flutter | flutterd (patched) |
+|---|---|---|
+| `analyze .` cold | 15–25s, 148 issues | 37–49s, 148 issues (0.2s LS spawn) |
+| `analyze .` warm | 15–25s | 0.6–1.4s, 148 replayed, exit 1 |
+| `analyze lib/main.dart` warm | ~9–12s clean | 0.05s clean |
+| `analyze-changed` 1 broken edit | n/a | 2.0–2.2s, error caught, exit 1 |
+| `test <one file>` | 14–24s exit 1 (stale *.g.dart on master) | 16–28s exit 1 (same real test) |
+
+Verdict: warm analyze is ~20–40x faster than cold `flutter analyze`;
+cold full analyze is SLOWER than the real toolchain (no incremental
+index reuse on first didOpen burst). Use flutterd for the edit loop
+(`analyze-changed` + warm `analyze`); keep real `flutter analyze`/`test`
+as the pre-merge gate until cold full-analyze is competitive.

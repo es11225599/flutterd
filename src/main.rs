@@ -97,8 +97,20 @@ fn call_once(port: u16, method: &str, params: Value) -> Result<Value, String> {
     stream.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
     stream.flush().ok();
     let mut reader = BufReader::new(stream);
+    // Read until a newline-terminated line. A single read_line is enough for
+    // `ping`, but a large analyze response (3113 files, hundreds of
+    // diagnostics) can arrive split across TCP segments; read_line on a
+    // BufReader handles that, BUT if the payload ever contains a raw newline
+    // inside a string the first line is truncated JSON. Accumulate until
+    // the buffer parses (or EOF), which is robust to both.
     let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).map_err(|e| e.to_string())?;
+    loop {
+        let mut chunk = String::new();
+        let n = reader.read_line(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        resp_line.push_str(&chunk);
+        if serde_json::from_str::<Value>(resp_line.trim()).is_ok() { break; }
+    }
     if resp_line.trim().is_empty() {
         return Err("daemon closed connection without responding".to_string());
     }

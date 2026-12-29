@@ -142,6 +142,34 @@ pub struct Request {
     pub params: Value,
 }
 
+
+/// Replace raw control newlines inside JSON strings with their escaped form,
+/// tracking string/escape state. Newlines OUTSIDE strings (pretty-printing)
+/// are untouched. Needed because the CLI<->daemon protocol is one JSON value
+/// per line: a single raw `\n` inside a diagnostic message (or test output)
+/// would split the frame and the client would parse a truncated line.
+pub fn strip_raw_newlines_in_strings(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in s.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_str => { out.push(ch); esc = true; }
+            '"' => { in_str = !in_str; out.push(ch); }
+            '\n' if in_str => out.push_str("\\n"),
+            '\r' if in_str => out.push_str("\\r"),
+            '\t' if in_str => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn log(msg: &str) {
     let line = format!("[{}] {}\n", now_ms(), msg);
     eprint!("{line}");
@@ -235,15 +263,29 @@ impl DaemonState {
                 .collect::<Vec<_>>(),
             _ => collect_dart_files(&target),
         };
-        if changed_only {
+        // `analyze` (not just `analyze-changed`) must treat unchanged files
+        // as already-analyzed: re-didOpen'ing an unchanged file does not make
+        // the server re-publish workspace diagnostics, so a warm full
+        // analyze returned the server's silence as a false clean. Filter to
+        // changed files for both modes; the no-progress replay below then
+        // returns the stored set when nothing was actually re-analyzed.
+        {
             files.retain(|f| {
                 let cur = std::fs::read_to_string(f).map(|t| simple_hash(&t)).unwrap_or_default();
                 self.file_hashes.get(f).map(|h| h != &cur).unwrap_or(true)
             });
         }
-        if files.is_empty() && changed_only {
+        let _ = changed_only;
+        if files.is_empty() {
             // Nothing changed: return stored diagnostics for the target scope.
-            let all: Vec<Diagnostic> = self.diagnostics.values().flatten().map(|d| Diagnostic {
+            let target_abs = if target.is_absolute() { target.clone() } else { std::env::current_dir().unwrap_or_default().join(&target) };
+            let target_canon = std::fs::canonicalize(&target_abs).unwrap_or(target_abs);
+            let in_scope = |dfile: &str| -> bool {
+                let p = PathBuf::from(dfile);
+                let pc = std::fs::canonicalize(&p).unwrap_or(p);
+                pc == target_canon || pc.starts_with(&target_canon)
+            };
+            let all: Vec<Diagnostic> = self.diagnostics.values().flatten().filter(|d| in_scope(&d.file)).map(|d| Diagnostic {
                 file: d.file.clone(), line: d.line, col: d.col, severity: d.severity.clone(), message: d.message.clone(), code: d.code.clone(),
             }).collect();
             let err = all.iter().filter(|d| d.severity == "error").count();
@@ -264,24 +306,88 @@ impl DaemonState {
         let analysis_ms = t0.elapsed().as_millis() as u64;
         let results = results?;
 
+        // Empty results means EITHER a genuinely clean tree OR the server
+        // never re-analyzed (see analyze_files progress tracking). Distinguish
+        // by stored diagnostics: if we hold stored diagnostics for these
+        // files, returning empty would fabricate a clean result — replay the
+        // stored set instead and say so. Only a truly empty store with an
+        // empty result may be reported clean.
+        // Stored diagnostics are keyed by the URI the SERVER published,
+        // which is not guaranteed to string-equal path_to_uri(fs path)
+        // (percent-encoding, symlink resolution, case). Match by decoded
+        // file path instead: DiagnosticSerde.file is uri_to_path(server_uri),
+        // so compare canonicalized file paths.
+        let scope_files: std::collections::HashSet<PathBuf> = files.iter()
+            .map(|f| std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())).collect();
+        let mut stored_for_scope: Vec<DiagnosticSerde> = Vec::new();
+        for (uri, diags) in &self.diagnostics {
+            let srv_path = PathBuf::from(crate::lsp_client::uri_to_path(uri));
+            let srv_canon = std::fs::canonicalize(&srv_path).unwrap_or(srv_path);
+            if scope_files.contains(&srv_canon) {
+                stored_for_scope.extend(diags.iter().cloned());
+                continue;
+            }
+            // Fallback: display path match (uri_to_path is identity on unix).
+            if files.iter().any(|f| f.to_string_lossy() == srv_canon.to_string_lossy()) {
+                stored_for_scope.extend(diags.iter().cloned());
+            }
+        }
+        // changed_only with an empty result and no stored hits for the
+        // touched files still means "server published nothing"; if the
+        // daemon holds ANY stored diagnostics from a prior wider analyze,
+        // replaying the whole stored set is safer than fabricating clean.
+        // (Single-file scope whose own file is clean correctly has empty
+        // stored_for_scope AND empty results -> clean is genuine.)
+        let any_stored_scope = !stored_for_scope.is_empty();
+        let nothing_sent = files.is_empty();
+        let no_progress_replay = results.is_empty()
+            && (any_stored_scope || nothing_sent);
+        if no_progress_replay {
+            log(&format!("analyze: server published nothing new; replaying {} stored diagnostics for scope", stored_for_scope.len()));
+        }
+
         for f in &files {
             if let Ok(t) = std::fs::read_to_string(f) {
                 self.file_hashes.insert(f.clone(), simple_hash(&t));
             }
         }
         let mut all: Vec<DiagnosticSerde> = Vec::new();
-        for (uri, diags) in &results {
-            let ser: Vec<DiagnosticSerde> = diags.iter().map(DiagnosticSerde::from).collect();
-            self.diagnostics.insert(uri.clone(), ser.clone());
-            all.extend(ser);
+        if no_progress_replay {
+            all = stored_for_scope.clone();
+        } else {
+            for (uri, diags) in &results {
+                let ser: Vec<DiagnosticSerde> = diags.iter().map(DiagnosticSerde::from).collect();
+                self.diagnostics.insert(uri.clone(), ser.clone());
+                all.extend(ser);
+            }
+            // Scope-external stored entries are intentionally NOT merged
+            // here: response diagnostics = this scope's fresh publish +
+            // (for changed_only) the daemon's stored set is available via a
+            // no-op replay call. Merging externals double-counted in
+            // benchmarks and made single-file scope misleading.
         }
         // Files with no diagnostics entry: clear stale entries.
-        for f in &files {
-            let uri = crate::lsp_client::path_to_uri(f);
-            if !results.contains_key(&uri) {
-                self.diagnostics.insert(uri, Vec::new());
+        // Only clear stale entries for files actually sent this call. Files
+        // whose hash matched (sent_any==false path) never reach here, but on a
+        // full analyze the server may only publish diagnostics for files WITH
+        // issues — absent entry then means "clean", which is correct. The
+        // danger case is a full-analyze timeout returning a partial map:
+        // clearing everything else would fabricate a clean tree. Guard: only
+        // clear when analysis settled before the deadline.
+        let settled = analysis_ms < timeout.as_millis() as u64 && !no_progress_replay;
+        let timed_out = analysis_ms >= timeout.as_millis() as u64;
+        if settled {
+            for f in &files {
+                let uri = crate::lsp_client::path_to_uri(f);
+                if !results.contains_key(&uri) {
+                    self.diagnostics.insert(uri, Vec::new());
+                }
             }
+        } else if timed_out {
+            log(&format!("analyze hit timeout after {analysis_ms}ms with partial results; keeping stored diagnostics for untouched files"));
         }
+        // no_progress_replay: keep ALL stored entries untouched (they are the
+        // answer for this call). Clearing them is exactly the false-clean bug.
         let error_count = all.iter().filter(|d| d.severity == "error").count();
         let plain: Vec<Diagnostic> = all.iter().map(|d| Diagnostic {
             file: d.file.clone(), line: d.line, col: d.col, severity: d.severity.clone(), message: d.message.clone(), code: d.code.clone(),
@@ -302,7 +408,8 @@ impl DaemonState {
             "duration_ms": total,
             "cold_start_ms": cold_ms,
             "analysis_ms": analysis_ms,
-            "files_analyzed": files.iter().map(|f| f.to_string_lossy().to_string()).collect::<Vec<_>>(),
+            "files_analyzed_count": files.len(),
+            "replayed_stored": no_progress_replay,
         }))
     }
 
@@ -334,7 +441,13 @@ impl DaemonState {
         let args: Vec<String> = params["args"].as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
-        let outcome = test_runner::run_flutter_test(&bat, &args)?;
+        // Project root for cwd: explicit `path` param, else derive from the
+        // first path arg, else the daemon cwd (where the old code silently
+        // failed with "No pubspec.yaml file found").
+        let proj = params["path"].as_str().map(PathBuf::from)
+            .or_else(|| args.iter().find(|a| !a.starts_with('-')).map(|a| project_root_for(&PathBuf::from(a))))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let outcome = test_runner::run_flutter_test(&bat, &args, Some(&proj))?;
         self.last_test = Some(LastTest { duration_ms: outcome.duration_ms, exit_code: outcome.exit_code, finished_at: now_ms() });
         Ok(json!({"ok": outcome.exit_code == 0, "exit_code": outcome.exit_code, "duration_ms": outcome.duration_ms, "output": outcome.output_tail}))
     }
@@ -464,7 +577,12 @@ pub fn serve() -> i32 {
                             Err(e) => json!({"id": null, "ok": false, "error": format!("bad request: {e}")}),
                         }
                     };
-                    let mut out = serde_json::to_string(&resp).unwrap_or_default();
+                    // serde_json already escapes control chars; this guard is
+                    // belt-and-braces against any future hand-built payload
+                    // containing a literal newline inside a string value,
+                    // which would split the one-line frame and corrupt the
+                    // client's read_line parse at a fixed column.
+                    let mut out = strip_raw_newlines_in_strings(&serde_json::to_string(&resp).unwrap_or_default());
                     out.push('\n');
                     if stream.write_all(out.as_bytes()).is_err() { break; }
                     let _ = stream.flush();

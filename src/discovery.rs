@@ -11,7 +11,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 pub const DEFAULT_FLUTTER_ROOT: &str = r"D:\Open Source Project\flutter\flutter";
+#[cfg(not(windows))]
+pub const DEFAULT_FLUTTER_ROOT: &str = "";
 pub const DEFAULT_PORT: u16 = 47631;
 
 #[derive(Debug, Clone)]
@@ -29,7 +32,7 @@ fn env(key: &str) -> Option<String> {
 
 /// Find `dart`/`dart.exe` on PATH (pure, testable with an explicit PATH value).
 pub fn find_on_path(path_var: &str, exe_names: &[&str]) -> Option<PathBuf> {
-    for dir in path_var.split(';').filter(|s| !s.is_empty()) {
+    for dir in path_var.split(std::path::MAIN_SEPARATOR).filter(|s| !s.is_empty()) {
         let base = PathBuf::from(dir.trim_matches('"'));
         for name in exe_names {
             let cand = base.join(name);
@@ -159,7 +162,7 @@ pub fn resolve_with(
     // Flutter root may still be known (env / default) even if not bootstrapped.
     if flutter_root.is_none() {
         let d = PathBuf::from(default_root);
-        if d.join("bin").join("flutter.bat").is_file() || d.join("bin").join("flutter").is_file() {
+        if flutter_entry_exists(&d) {
             flutter_root = Some(d);
         }
     }
@@ -209,24 +212,54 @@ pub fn analyze_timeout_ms() -> u64 {
         .unwrap_or(120_000)
 }
 
-/// State dir: %LOCALAPPDATA%\flutterd (override FLUTTERD_STATE_DIR for tests).
+/// State dir: FLUTTERD_STATE_DIR, else %LOCALAPPDATA%\flutterd on Windows,
+/// $XDG_STATE_HOME/flutterd or ~/.local/state/flutterd elsewhere (never the
+/// OS temp dir, which macOS purges and Windows resets unpredictably).
 pub fn state_dir() -> PathBuf {
     if let Ok(v) = std::env::var("FLUTTERD_STATE_DIR") {
         if !v.trim().is_empty() {
             return PathBuf::from(v);
         }
     }
+    #[cfg(windows)]
     if let Ok(v) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(v).join("flutterd");
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(v) = std::env::var("XDG_STATE_HOME") {
+            if !v.trim().is_empty() {
+                return PathBuf::from(v).join("flutterd");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".local").join("state").join("flutterd");
+        }
     }
     std::env::temp_dir().join("flutterd")
 }
 
+/// Flutter entrypoint for this platform. On Windows the .bat shim is the
+/// only launcher; everywhere else `bin/flutter` (the .bat is not executable
+/// and spawning it fails with Permission denied).
 pub fn flutter_bat(root: &Path) -> PathBuf {
-    let bat = root.join("bin").join("flutter.bat");
-    if bat.is_file() {
-        bat
-    } else {
-        root.join("bin").join("flutter")
+    #[cfg(windows)]
+    {
+        let bat = root.join("bin").join("flutter.bat");
+        if bat.is_file() {
+            return bat;
+        }
     }
+    root.join("bin").join("flutter")
+}
+
+/// Same platform rule for the `bin/flutter.bat` existence probe in resolve().
+pub fn flutter_entry_exists(root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if root.join("bin").join("flutter.bat").is_file() {
+            return true;
+        }
+    }
+    root.join("bin").join("flutter").is_file()
 }
