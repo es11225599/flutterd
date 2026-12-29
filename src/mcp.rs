@@ -107,6 +107,56 @@ fn tool_error_text(message: &str) -> Value {
     })
 }
 
+/// Compact an analyze/analyze_changed daemon result for MCP transport.
+///
+/// The daemon result carries every diagnostic in full (~1KB each with
+/// multi-line messages). On a 148-issue tree that's a 139KB tool result —
+/// it floods the calling agent's context on every edit-loop check.
+/// MCP consumers need: counts, fatal/error flags, timings, and the
+/// diagnostics ONLY for the files the caller asked about (or errors
+/// first when no file filter was given), capped at 50. Everything else
+/// stays available via the structuredContent summary fields below and
+/// via `flutterd analyze --json` on the CLI (full fidelity there).
+fn compact_analyze(r: &Value, scope_paths: &[String]) -> Value {
+    let diags = r.get("diagnostics").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let total = diags.len();
+    let in_scope = |d: &Value| -> bool {
+        if scope_paths.is_empty() { return false; }
+        let f = d.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        scope_paths.iter().any(|sp| f == sp.as_str() || f.contains(sp.as_str()))
+    };
+    let mut scoped: Vec<Value> = diags.iter().filter(|d| in_scope(d)).cloned().collect();
+    if scope_paths.is_empty() {
+        // No file filter: errors first, then warnings, then the rest.
+        let rank = |d: &Value| match d.get("severity").and_then(|v| v.as_str()) {
+            Some("error") => 0,
+            Some("warning") => 1,
+            _ => 2,
+        };
+        let mut sorted = diags.clone();
+        sorted.sort_by_key(|d| rank(d));
+        scoped = sorted;
+    }
+    let cap = 50usize;
+    let kept = scoped.len().min(cap);
+    let kept_diags: Vec<Value> = scoped.into_iter().take(cap).collect();
+    json!({
+        "ok": r.get("ok").cloned().unwrap_or(json!(true)),
+        "fatal": r.get("fatal").cloned().unwrap_or(json!(false)),
+        "diagnostics_count": r.get("diagnostics_count").cloned().unwrap_or(json!(total)),
+        "error_count": r.get("error_count").cloned().unwrap_or(json!(0)),
+        "duration_ms": r.get("duration_ms").cloned().unwrap_or(json!(0)),
+        "cold_start_ms": r.get("cold_start_ms").cloned().unwrap_or(json!(0)),
+        "analysis_ms": r.get("analysis_ms").cloned().unwrap_or(json!(0)),
+        "files_analyzed_count": r.get("files_analyzed_count").cloned().unwrap_or(json!(0)),
+        "replayed_stored": r.get("replayed_stored").cloned().unwrap_or(json!(false)),
+        "note": r.get("note").cloned().unwrap_or(Value::Null),
+        "diagnostics_shown": kept,
+        "diagnostics_truncated": total.saturating_sub(kept),
+        "diagnostics": kept_diags,
+    })
+}
+
 fn cap_output_tail(s: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     if lines.len() <= max_lines {
@@ -151,13 +201,14 @@ fn dispatch_tool(backend: &dyn Fn(&str, Value) -> Result<Value, String>, name: &
                 "fatal_infos": arg("fatalInfos").as_bool().unwrap_or(false),
             });
             match backend("analyze", params) {
-                Ok(mut r) => {
+                Ok(r) => {
                     let is_err = r["fatal"].as_bool().unwrap_or(false)
                         || r["error_count"].as_i64().unwrap_or(0) > 0;
-                    let mut out = tool_result_text(&r);
+                    let path_arg = arg("path").as_str().map(|s| s.to_string());
+                    let scope: Vec<String> = path_arg.map(|p| vec![p]).unwrap_or_default();
+                    let compact = compact_analyze(&r, &scope);
+                    let mut out = tool_result_text(&compact);
                     if is_err { out["isError"] = json!(true); }
-                    // keep diagnostics first/compact by construction of daemon result
-                    let _ = &mut r;
                     out
                 }
                 Err(e) => tool_error_text(&e),
@@ -179,8 +230,13 @@ fn dispatch_tool(backend: &dyn Fn(&str, Value) -> Result<Value, String>, name: &
             };
             match backend(method, params) {
                 Ok(r) => {
-                    let mut out = tool_result_text(&r);
-                    if r["fatal"].as_bool().unwrap_or(false) || r["error_count"].as_i64().unwrap_or(0) > 0 {
+                    let is_err = r["fatal"].as_bool().unwrap_or(false) || r["error_count"].as_i64().unwrap_or(0) > 0;
+                    let scope: Vec<String> = paths.as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                        .unwrap_or_default();
+                    let compact = compact_analyze(&r, &scope);
+                    let mut out = tool_result_text(&compact);
+                    if is_err {
                         out["isError"] = json!(true);
                     }
                     out
